@@ -215,10 +215,17 @@
   border-radius: 50%;
   background: currentColor;
   will-change: transform, opacity;
-  animation: onh-pulse 2s ease-out infinite;
+  animation: onh-pulse-grow 2s ease-out infinite, onh-pulse-fade 2s linear infinite;
 }
 
-@keyframes onh-pulse {
-  from { transform: scale(1); opacity: 0.45; }
-  to { transform: scale(2.6); opacity: 0; }
+/* Separate animations: the halo grows quickly at first but fades evenly, so it
+   is still visible once it is large. */
+@keyframes onh-pulse-grow {
+  from { transform: scale(1); }
+  to { transform: scale(2.6); }
+}
+
+@keyframes onh-pulse-fade {
+  from { opacity: 0.6; }
+  to { opacity: 0; }
 }

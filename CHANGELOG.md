@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.2
+
+- **More visible pulse.** The halo had become fainter in 1.5.1 because it faded
+  out too quickly. It now fades evenly again and starts out stronger.
+
+---
+
 ## 1.5.1
 
 Performance release, most noticeable in vaults with thousands of notes.
