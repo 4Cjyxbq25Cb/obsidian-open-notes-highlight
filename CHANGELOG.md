@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.5.0
+
+### Pulsing open notes
+
+Open and pinned notes can now emit a soft **pulsing halo** in their highlight
+color, which makes them easy to spot in a busy graph
+([#2](https://github.com/4Cjyxbq25Cb/obsidian-open-notes-highlight/issues/2)).
+Turn on **Pulse** in the in-graph control panel or **Pulse open notes** in the
+settings. It is off by default: the graph has to redraw continuously while it
+pulses, which uses more power.
+
+### Fixes
+
+- **Highlights follow you right away.** Once the graph had settled, switching to
+  another note did not show up in it until you moved the mouse over the graph.
+- **The active note uses your color.** Obsidian paints the active note in the
+  theme's accent color, which overrode the color chosen here.
+- **Enlarged notes stay centered** on their position; they used to shift to the
+  lower right as the size multiplier grew.
+- **Pinning and unpinning a tab** updates the graph immediately instead of at the
+  next note switch.
+- **The graph no longer restarts its simulation** on every data refresh while a
+  size multiplier other than 1 is set.
+- **Size and dimming work again after the plugin is updated or re-enabled**
+  while a graph is open; previously the graph had to be reopened.
+- **Color groups edited while a note is highlighted** are no longer replaced by
+  the old group color when the highlight ends.
+
+---
+
 ## 1.4.2
 
 Documentation release — no changes to the plugin's behavior.

@@ -7,7 +7,8 @@ An [Obsidian](https://obsidian.md) plugin that visually highlights currently ope
 ## Features
 
 - **Color highlight** — open notes appear in a custom color
-- **Size boost** — open notes are enlarged to a fixed size, independent of link count
+- **Size boost** — open notes are enlarged by a multiplier of your choice
+- **Pulse** (optional) — open and pinned notes emit a soft pulsing halo in their highlight color
 - **Dim other nodes** — non-open notes are faded out so open notes stand out
 - **Highlight linked notes** (optional) — notes directly linked to an open/pinned note are tinted in the same color at reduced opacity, so you can spot neighbors without confusing them for open notes
 - **Highlight edges** (optional) — edges connecting to an open/pinned note are tinted in that note's color, the same effect Obsidian applies when you hover a node in the graph
@@ -27,9 +28,9 @@ An [Obsidian](https://obsidian.md) plugin that visually highlights currently ope
 
 ### Manual installation
 
-1. Download `main.js` and `manifest.json` from the [latest release](https://github.com/4Cjyxbq25Cb/obsidian-open-notes-highlight/releases/latest)
+1. Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/4Cjyxbq25Cb/obsidian-open-notes-highlight/releases/latest)
 2. Create a folder `open-notes-graph-highlight` inside your vault's `.obsidian/plugins/` directory
-3. Copy both files into that folder
+3. Copy the three files into that folder
 4. Reload Obsidian and enable the plugin in Settings → Community Plugins
 
 ## Usage
@@ -46,9 +47,15 @@ A small **control panel** appears in the bottom-right corner of the graph view f
 |---|---|---|
 | **Scope** | Which notes count as open: all panels, the active panel only, or a saved workspace | `All panels` |
 | **Workspace** | Which saved workspace to read (only shown in workspace scope) | active workspace |
-| **Highlight color** | Color used to highlight open notes | `#e06c75` (red) |
-| **Node size** | Fixed visual size of open notes (normal nodes: ~2–3) | `8` |
-| **Dim opacity** | Opacity of non-open nodes (0 = invisible, 1 = normal) | `0.15` |
+| **Open note color** | Color used to highlight open notes | `#e06c75` (red) |
+| **Pinned note color** | Color used to highlight pinned notes | `#61afef` (blue) |
+| **Size multiplier** | How much larger open notes appear (1 = normal size) | `1` |
+| **Pulse open notes** | Soft pulsing halo behind open and pinned notes; redraws the graph continuously | off |
+| **Dim opacity** | Opacity of non-open nodes (0 = invisible, 1 = normal) | `1` |
+| **Highlight linked notes** | Also tint notes directly linked to an open or pinned note | off |
+| **Linked note opacity** | Opacity of those linked notes | `1` |
+| **Highlight edges** | Tint edges that touch an open or pinned note | off |
+| **Edge opacity** | Opacity of those edges | `1` |
 
 All settings are also accessible directly in the graph view via the control panel.
 

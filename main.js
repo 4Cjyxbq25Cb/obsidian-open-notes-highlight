@@ -23,7 +23,7 @@
  *
  * A requestAnimationFrame loop runs continuously for each graph renderer,
  * calling `applyToNode` on every node every frame. This ensures newly added
- * nodes are patched promptly and that color / weight changes take effect
+ * nodes are patched promptly and that color / size changes take effect
  * without waiting for a Obsidian-triggered redraw.
  */
 
@@ -44,7 +44,16 @@ const DEFAULTS = {
   linkedOpacity: 1,      // worldAlpha used for linked notes (open/pinned notes always use 1)
   highlightEdges: false, // whether edges touching an open/pinned note get tinted in its color
   edgeOpacity: 1,        // worldAlpha used for highlighted edges
+  pulse: false,          // whether open/pinned notes emit a soft pulsing halo
 };
+
+// Halo animation: one pulse takes PULSE_MS, during which the halo grows from
+// the node's own radius to PULSE_SCALE times that and fades out from PULSE_ALPHA.
+const PULSE_MS = 2000;
+const PULSE_SCALE = 2.6;
+const PULSE_ALPHA = 0.45;
+// Obsidian draws every node circle with this radius and scales it to size.
+const CIRCLE_RADIUS = 100;
 
 // Settings whose value shows or hides other settings; the imperative settings
 // tab re-renders when one of them changes.
@@ -135,6 +144,11 @@ class SettingsTab extends obsidian.PluginSettingTab {
         name: 'Size multiplier',
         desc: 'How much larger open notes appear relative to the graph\'s node size setting (1 = same size, 2 = twice as large)',
         control: { type: 'slider', key: 'sizeMult', min: 1, max: 5, step: 0.2 },
+      },
+      {
+        name: 'Pulse open notes',
+        desc: 'Show a soft pulsing halo behind open and pinned notes. The graph redraws continuously while this is on, which uses more power.',
+        control: { type: 'toggle', key: 'pulse' },
       },
       {
         name: 'Dim opacity',
@@ -230,6 +244,8 @@ class OpenNotesHighlight extends obsidian.Plugin {
     this._pinnedColorInt = 0;
     // Pending coalesced update, see requestUpdate().
     this._updateFrame = null;
+    // Open leaves mapped to their 'pinned-change' listener, see watchLeaves().
+    this.watchedLeaves = new Map();
     // Used for "active panel only" scope: the .workspace-tabs container element
     // of the most recently focused markdown leaf, plus its file path as a fallback
     // for the brief moment when the containerEl is detached from the DOM.
@@ -328,10 +344,12 @@ class OpenNotesHighlight extends obsidian.Plugin {
 
   onunload() {
     // Deactivate the getters installed on PixiJS objects (they check _active),
-    // restore each node's original color/weight, and force one redraw so the
+    // restore each node's original color/size, and force one redraw so the
     // graph returns to its normal appearance immediately.
     this._active = false;
     if (this._updateFrame !== null) cancelAnimationFrame(this._updateFrame);
+    for (const [leaf, ref] of this.watchedLeaves) leaf.offref(ref);
+    this.watchedLeaves.clear();
     this.app.workspace.getLeavesOfType('graph').forEach(leaf => {
       const renderer = leaf.view?.renderer;
       if (!renderer?.nodes) return;
@@ -349,6 +367,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
     }
     this._gen++; // invalidate the per-node/per-link status caches
     this.refreshColors();
+    this.watchLeaves();
     this.refreshOpenPaths();
     this.computeLinkedPaths();
     this.buildStatusIndex();
@@ -366,6 +385,24 @@ class OpenNotesHighlight extends obsidian.Plugin {
       this._updateFrame = null;
       if (this._active) this.update();
     });
+  }
+
+  // Pinning or unpinning a tab fires no workspace event, only 'pinned-change' on
+  // the leaf itself, so every open leaf gets a listener. Listeners of closed
+  // leaves are dropped again so they don't keep the leaves alive.
+  watchLeaves() {
+    const current = new Set();
+    this.app.workspace.iterateAllLeaves(leaf => {
+      current.add(leaf);
+      if (!this.watchedLeaves.has(leaf)) {
+        this.watchedLeaves.set(leaf, leaf.on('pinned-change', () => this.requestUpdate()));
+      }
+    });
+    for (const [leaf, ref] of this.watchedLeaves) {
+      if (current.has(leaf)) continue;
+      leaf.offref(ref);
+      this.watchedLeaves.delete(leaf);
+    }
   }
 
   // ── Saved workspaces ───────────────────────────────────────────────────────
@@ -582,11 +619,14 @@ class OpenNotesHighlight extends obsidian.Plugin {
   //
   // This runs several times per node per frame (worldAlpha/worldTransform
   // getters plus applyToNode), so the result is cached on the node and only
-  // looked up again when update() bumps the generation counter.
+  // looked up again when update() bumps the generation counter. The cache also
+  // records its owner: nodes outlive the plugin instance, and the counter of a
+  // re-enabled plugin starts over.
   getNodeStatus(node) {
     if (!this._active || !this.settings.enabled || !node?.id) return null;
-    if (node._onhGen === this._gen) return node._onhStatus;
+    if (node._onhOwner === this && node._onhGen === this._gen) return node._onhStatus;
     const status = this.statusIndex.get(node.id) ?? null;
+    node._onhOwner = this;
     node._onhGen = this._gen;
     node._onhStatus = status;
     return status;
@@ -615,11 +655,14 @@ class OpenNotesHighlight extends obsidian.Plugin {
   //
   // Re-patch detection: node.circle is replaced when Obsidian recycles or
   // recreates a node's display object. We store the current reference in
-  // node._onhPatchedCircle and re-patch whenever it changes.
+  // node._onhPatchedCircle and re-patch whenever it changes. The owner is
+  // checked too: after the plugin is disabled and re-enabled (or updated), the
+  // circle still carries the inert getters of the previous instance.
   patchNodeCircle(node) {
     if (!node.circle) return;
-    if (node._onhPatchedCircle === node.circle) return;
+    if (node._onhPatchedCircle === node.circle && node._onhCircleOwner === this) return;
     node._onhPatchedCircle = node.circle;
+    node._onhCircleOwner = this;
     const plugin = this;
     const circle = node.circle;
 
@@ -654,17 +697,20 @@ class OpenNotesHighlight extends obsidian.Plugin {
     // consistent as the user zooms in and out.
     const wt = circle.transform?.worldTransform;
     if (wt) {
-      for (const k of ['a', 'b', 'c', 'd']) {
-        let val = wt[k] ?? 0;
+      const raw = { a: wt.a, b: wt.b, c: wt.c, d: wt.d, tx: wt.tx, ty: wt.ty };
+      const scaled = () => plugin._active && plugin.settings.enabled && plugin.isSizedNode(node);
+      // The circle's pivot is its center, so the translation has to follow the
+      // larger scale; otherwise the node grows away from its real position.
+      const getters = {
+        tx: m => raw.tx - (m - 1) * (circle.pivot.x * raw.a + circle.pivot.y * raw.c),
+        ty: m => raw.ty - (m - 1) * (circle.pivot.x * raw.b + circle.pivot.y * raw.d),
+      };
+      for (const k of ['a', 'b', 'c', 'd', 'tx', 'ty']) {
+        const enlarge = getters[k] ?? (m => raw[k] * m);
         try {
           Object.defineProperty(wt, k, {
-            get() {
-              if (plugin._active && plugin.settings.enabled && plugin.isSizedNode(node)) {
-                return val * plugin.settings.sizeMult;
-              }
-              return val;
-            },
-            set(v) { val = v; },
+            get() { return scaled() ? enlarge(plugin.settings.sizeMult) : raw[k]; },
+            set(v) { raw[k] = v; },
             configurable: true,
             enumerable: true,
           });
@@ -678,12 +724,13 @@ class OpenNotesHighlight extends obsidian.Plugin {
   // Cached per link per generation, like getNodeStatus — the _tintRGB and
   // worldAlpha getters call this every frame for every edge.
   getLinkColorKind(link) {
-    if (link._onhGen === this._gen) return link._onhKind;
+    if (link._onhOwner === this && link._onhGen === this._gen) return link._onhKind;
     const src = this.statusIndex.get(link.source?.id);
     const tgt = this.statusIndex.get(link.target?.id);
     let kind = null;
     if (src === 'pinned' || tgt === 'pinned') kind = 'pinned';
     else if (src === 'open' || tgt === 'open') kind = 'open';
+    link._onhOwner = this;
     link._onhGen = this._gen;
     link._onhKind = kind;
     return kind;
@@ -756,12 +803,52 @@ class OpenNotesHighlight extends obsidian.Plugin {
     } catch(e) {}
   }
 
-  // Puts back the color and weight a node had before we highlighted it.
+  // Puts back the color and size a node had before we highlighted it.
   restoreNode(node) {
-    if (!node._onhSaved) return;
-    node.color = node._onhOrigColor;
-    node.weight = node._onhOrigWeight;
-    delete node._onhSaved; delete node._onhOrigColor; delete node._onhOrigWeight;
+    if (!node._onhColor) return;
+    // Skip the color if Obsidian has replaced ours in the meantime.
+    if (node.color === node._onhColor) node.color = node._onhOrigColor;
+    // Uncover the prototype methods again.
+    delete node.getSize;
+    delete node.getFillColor;
+    delete node._onhColor; delete node._onhOrigColor;
+  }
+
+  // Overrides getSize() on a single node, which drives its radius, its label
+  // position and its hover area. The size is computed by Obsidian's own method,
+  // from a weight scaled by sizeMult² for the duration of the call.
+  //
+  // node.weight itself must stay untouched: Obsidian compares it with the real
+  // link count on every data refresh and restarts the physics simulation when
+  // they differ, which would make the graph wobble while the user types.
+  overrideNodeSize(node) {
+    const plugin = this;
+    const original = Object.getPrototypeOf(node).getSize;
+    if (typeof original !== 'function') return;
+    node.getSize = function () {
+      if (!plugin.isSizedNode(this)) return original.call(this);
+      const weight = this.weight;
+      this.weight = (weight || 1) * plugin.settings.sizeMult * plugin.settings.sizeMult;
+      try {
+        return original.call(this);
+      } finally {
+        this.weight = weight;
+      }
+    };
+  }
+
+  // Obsidian marks the active note's node as 'focused' and paints it in the
+  // theme's accent color, ignoring node.color. Overriding getFillColor() gives
+  // that node its highlight color too; the hover color is left alone.
+  overrideNodeFill(node) {
+    const plugin = this;
+    const original = Object.getPrototypeOf(node).getFillColor;
+    if (typeof original !== 'function') return;
+    node.getFillColor = function () {
+      const hovered = this.renderer?.getHighlightNode?.() === this;
+      if (this.type === 'focused' && !hovered && this._onhColor && plugin.getNodeStatus(this)) return this._onhColor;
+      return original.call(this);
+    };
   }
 
   // Applies color, size, and circle patches to a single node every frame.
@@ -773,11 +860,6 @@ class OpenNotesHighlight extends obsidian.Plugin {
       this.restoreNode(node);
       return;
     }
-    if (!node._onhSaved) {
-      node._onhSaved = true;
-      node._onhOrigColor = node.color;
-      node._onhOrigWeight = node.weight;
-    }
     // 'linked-*' notes reuse the color of the note they're linked to; the
     // reduced opacity that sets them apart is applied via worldAlpha
     // (see patchNodeCircle), not here — node.color.a has no visible effect
@@ -785,14 +867,74 @@ class OpenNotesHighlight extends obsidian.Plugin {
     const rgb = status === 'pinned' || status === 'linked-pinned' ? this._pinnedColorInt : this._colorInt;
     // Only written when it differs, so a steady graph doesn't allocate a new
     // color object per highlighted node per frame.
-    if (node.color?.rgb !== rgb || node.color.a !== 1) node.color = { a: 1, rgb };
-    // node.weight drives the node's physics body size and click target.
-    // Scale by sizeMult² so the physics body matches the visual size.
-    // Linked notes keep their original weight — only pinned/open are enlarged.
-    const weight = status === 'pinned' || status === 'open'
-      ? (node._onhOrigWeight || 1) * this.settings.sizeMult * this.settings.sizeMult
-      : node._onhOrigWeight;
-    if (node.weight !== weight) node.weight = weight;
+    if (node._onhColor && node.color === node._onhColor && node.color.rgb === rgb) return;
+    if (!node._onhColor) {
+      this.overrideNodeSize(node);
+      this.overrideNodeFill(node);
+    }
+    // Any color that isn't the one we wrote comes from Obsidian (e.g. a color
+    // group the user just edited) and is what has to be restored later.
+    if (!node._onhColor || node.color !== node._onhColor) node._onhOrigColor = node.color;
+    node.color = node._onhColor = { a: 1, rgb };
+  }
+
+  // ── Pulse ──────────────────────────────────────────────────────────────────
+
+  // Creates, animates and removes the halos of one renderer; called every frame.
+  // `halos` maps each pulsing node to its PIXI.Graphics. A halo is a filled
+  // circle added behind the node (Obsidian sorts by zIndex; nodes use 1), and
+  // its position and base size are copied from the node's circle.
+  //
+  // Returns true if the graph has to be redrawn.
+  updateHalos(renderer, halos) {
+    const hanger = renderer.hanger; // container of all nodes; null while the graph is torn down
+    const pulsing = this._active && this.settings.enabled && this.settings.pulse && !!hanger;
+    let redraw = false;
+
+    for (const [node, halo] of halos) {
+      if (pulsing && node.circle && halo.parent === hanger && this.isSizedNode(node)) continue;
+      this.removeHalo(halo);
+      halos.delete(node);
+      redraw = true;
+    }
+    // offsetParent is null while the graph sits in a background tab.
+    if (!pulsing || !renderer.nodes || !renderer.containerEl?.offsetParent) return redraw;
+
+    const phase = (performance.now() % PULSE_MS) / PULSE_MS;
+    const growth = 1 - (1 - phase) * (1 - phase); // ease-out
+    for (const node of renderer.nodes) {
+      const circle = node.circle;
+      if (!circle || !this.isSizedNode(node)) continue;
+      let halo = halos.get(node);
+      if (!halo) {
+        // Built from the circle's own class, so it matches the PixiJS instance
+        // Obsidian uses without relying on a global.
+        halo = new circle.constructor();
+        halo.eventMode = 'none';
+        halo.zIndex = 0;
+        halo.beginFill(0xffffff);
+        halo.drawCircle(0, 0, CIRCLE_RADIUS);
+        halo.endFill();
+        hanger.addChild(halo);
+        halos.set(node, halo);
+      }
+      halo.visible = circle.visible;
+      if (!circle.visible) continue;
+      halo.position.set(circle.x, circle.y);
+      // The circle is additionally enlarged by sizeMult at draw time.
+      halo.scale.set(circle.scale.x * this.settings.sizeMult * (1 + (PULSE_SCALE - 1) * growth));
+      halo.tint = this.getNodeStatus(node) === 'pinned' ? this._pinnedColorInt : this._colorInt;
+      // circle.alpha carries Obsidian's own fading (e.g. while hovering another node).
+      halo.alpha = PULSE_ALPHA * (1 - phase) * circle.alpha;
+      redraw = true;
+    }
+    return redraw;
+  }
+
+  removeHalo(halo) {
+    if (halo.destroyed) return; // already gone together with the graph
+    halo.parent?.removeChild(halo);
+    halo.destroy();
   }
 
   // ── Renderer loop ──────────────────────────────────────────────────────────
@@ -807,21 +949,28 @@ class OpenNotesHighlight extends obsidian.Plugin {
   // all of them. The per-frame cost is low: it is just a property read per
   // node, with no DOM access or layout thrashing.
   //
-  // Note: renderer.changed() is called only on settings saves (see saveSettings),
-  // NOT here. Calling it every frame re-triggers the physics simulation each
-  // tick, causing the graph to jitter continuously.
+  // Obsidian stops drawing a graph about a second after the last activity, so
+  // renderer.changed() has to be called whenever something visible changed —
+  // but only then, since each call keeps the graph drawing for another second.
+  // The pulse is the one effect that needs it on every frame.
   attachToRenderer(renderer) {
     const plugin = this;
     let frameId;
     // While highlighting is off, one pass per update is enough to restore the
     // nodes; after that the loop idles instead of walking every node each frame.
     let restoredGen = -1;
+    // The update this graph was last redrawn for; every update() may have changed
+    // which notes are highlighted or dimmed, so each one needs a redraw.
+    let drawnGen = -1;
+    const halos = new Map(); // see updateHalos()
     const loop = () => {
       // Stop looping once the renderer's graph leaf is gone (liveRenderers is
       // rebuilt on every update, and closing a leaf fires layout-change).
       // Removing it from patchedRenderers releases our reference to it.
       if (!plugin.liveRenderers.has(renderer)) {
         plugin.patchedRenderers.delete(renderer);
+        halos.forEach(halo => plugin.removeHalo(halo));
+        halos.clear();
         return;
       }
       const enabled = plugin.settings.enabled;
@@ -834,10 +983,17 @@ class OpenNotesHighlight extends obsidian.Plugin {
       // earlier fall through to their original values when it is off.
       const links = renderer.links;
       if (links && enabled && plugin.settings.highlightEdges) links.forEach(link => plugin.patchLinkLine(link));
+      const pulsing = plugin.updateHalos(renderer, halos);
+      if (pulsing || drawnGen !== plugin._gen) renderer.changed?.();
+      drawnGen = plugin._gen;
       frameId = requestAnimationFrame(loop);
     };
     frameId = requestAnimationFrame(loop);
-    this.register(() => cancelAnimationFrame(frameId));
+    this.register(() => {
+      cancelAnimationFrame(frameId);
+      halos.forEach(halo => plugin.removeHalo(halo));
+      halos.clear();
+    });
   }
 
   // ── In-graph control panel ─────────────────────────────────────────────────
@@ -927,6 +1083,10 @@ class OpenNotesHighlight extends obsidian.Plugin {
       this.settings.dimOpacity = v; await this.saveSettings();
     });
 
+    const pulseToggle = this._toggleRow(contentEl, 'Pulse', '', this.settings.pulse, async v => {
+      this.settings.pulse = v; await this.saveSettings();
+    });
+
     const linkedToggle = this._toggleRow(contentEl, 'Highlight linked', 'onh-row-bt', this.settings.highlightLinked, async v => {
       this.settings.highlightLinked = v; await this.saveSettings();
     });
@@ -944,7 +1104,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
     });
 
     this.graphPanels.push({
-      panel, enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, linkedToggle, edgesToggle,
+      panel, enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, pulseToggle, linkedToggle, edgesToggle,
       updateSize: sizeRow.update, updateDim: dimRow.update, updateLinkedOpacity: linkedOpacityRow.update,
       updateEdgeOpacity: edgeOpacityRow.update,
     });
@@ -1006,7 +1166,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
     row.createSpan({ cls: 'onh-label', text: label });
     const input = row.createEl('input', { cls: 'onh-color', type: 'color' });
     input.value = value;
-    input.addEventListener('input', e => { onSet(e.target.value); this.refreshColors(); });
+    input.addEventListener('input', e => { onSet(e.target.value); this.refreshColors(); this.redrawGraphs(); });
     input.addEventListener('change', async e => { onSet(e.target.value); await this.saveSettings(); });
     return input;
   }
@@ -1052,13 +1212,14 @@ class OpenNotesHighlight extends obsidian.Plugin {
       : [{ value: '', label: this.workspacesApi() ? 'None saved' : 'Plugin off' }];
     const resolvedWorkspace = inWorkspaceScope ? this.resolveWorkspaceName() : null;
 
-    for (const { enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, linkedToggle, edgesToggle, updateSize, updateDim, updateLinkedOpacity, updateEdgeOpacity } of this.graphPanels) {
+    for (const { enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, pulseToggle, linkedToggle, edgesToggle, updateSize, updateDim, updateLinkedOpacity, updateEdgeOpacity } of this.graphPanels) {
       enableToggle.checked = this.settings.enabled;
       scopeSelect.select.value = this.settings.scope;
       workspaceSelect.row.classList.toggle('onh-hidden', !inWorkspaceScope);
       if (inWorkspaceScope) workspaceSelect.setOptions(workspaceOptions, resolvedWorkspace ?? '');
       colorInput.value = this.settings.color;
       pinnedColorInput.value = this.settings.pinnedColor;
+      pulseToggle.checked = this.settings.pulse;
       linkedToggle.checked = this.settings.highlightLinked;
       edgesToggle.checked = this.settings.highlightEdges;
       updateSize(this.settings.sizeMult);
@@ -1082,13 +1243,12 @@ class OpenNotesHighlight extends obsidian.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
     this.update();
-    // Trigger a one-shot redraw so color / size changes are visible immediately.
-    // This is intentionally called only here (on explicit user action), not in
-    // the rAF loop — calling renderer.changed() every frame re-runs the physics
-    // simulation each tick, which makes the graph jitter continuously.
-    this.app.workspace.getLeavesOfType('graph').forEach(leaf => {
-      leaf.view?.renderer?.changed?.();
-    });
+    this.redrawGraphs();
+  }
+
+  // Wakes up idle graphs so they pick up the current settings.
+  redrawGraphs() {
+    this.liveRenderers.forEach(renderer => renderer.changed?.());
   }
 }
 
