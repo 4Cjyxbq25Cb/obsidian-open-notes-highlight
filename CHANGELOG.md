@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.1
+
+Performance release, most noticeable in vaults with thousands of notes.
+
+- **Pulsing no longer redraws the graph.** The halo is now animated by the
+  browser behind the graph instead of being drawn into it. In 1.5.0, the whole
+  graph was redrawn for every frame of the pulse, which made Obsidian sluggish
+  in large vaults.
+- **Fewer redraws when switching notes.** The graph is drawn just often enough
+  to show the new highlight.
+- **No work while the graph rests.** Nodes and edges are only checked while
+  Obsidian is actually drawing the graph.
+- Halos stay visible when the graph is zoomed far out.
+
+---
+
 ## 1.5.0
 
 ### Pulsing open notes

@@ -47,13 +47,14 @@ const DEFAULTS = {
   pulse: false,          // whether open/pinned notes emit a soft pulsing halo
 };
 
-// Halo animation: one pulse takes PULSE_MS, during which the halo grows from
-// the node's own radius to PULSE_SCALE times that and fades out from PULSE_ALPHA.
-const PULSE_MS = 2000;
-const PULSE_SCALE = 2.6;
-const PULSE_ALPHA = 0.45;
-// Obsidian draws every node circle with this radius and scales it to size.
-const CIRCLE_RADIUS = 100;
+// Smallest radius (in CSS pixels) a pulsing halo starts from, so that it stays
+// visible when the graph is zoomed far out. The animation is in styles.css.
+const MIN_HALO_RADIUS = 4;
+
+// Obsidian stops drawing a graph once this many frames passed without activity.
+const IDLE_AFTER_FRAMES = 60;
+// Frames to draw after a highlight change; see redraw().
+const REDRAW_FRAMES = 4;
 
 // Settings whose value shows or hides other settings; the imperative settings
 // tab re-renders when one of them changes.
@@ -147,7 +148,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
       },
       {
         name: 'Pulse open notes',
-        desc: 'Show a soft pulsing halo behind open and pinned notes. The graph redraws continuously while this is on, which uses more power.',
+        desc: 'Show a soft pulsing halo behind open and pinned notes.',
         control: { type: 'toggle', key: 'pulse' },
       },
       {
@@ -806,12 +807,21 @@ class OpenNotesHighlight extends obsidian.Plugin {
   // Puts back the color and size a node had before we highlighted it.
   restoreNode(node) {
     if (!node._onhColor) return;
-    // Skip the color if Obsidian has replaced ours in the meantime.
-    if (node.color === node._onhColor) node.color = node._onhOrigColor;
     // Uncover the prototype methods again.
     delete node.getSize;
     delete node.getFillColor;
+    // Only set by the fallback in applyToNode(); skipped if Obsidian has
+    // replaced our color in the meantime.
+    if (node.color === node._onhColor) node.color = node._onhOrigColor;
     delete node._onhColor; delete node._onhOrigColor;
+    this.snapTint(node);
+  }
+
+  // Obsidian fades a node to a new color over many frames. Setting the final
+  // color right away lets redraw() get by with a handful of them.
+  snapTint(node) {
+    const rgb = node.getFillColor?.()?.rgb;
+    if (node.circle && rgb !== undefined) node.circle.tint = rgb;
   }
 
   // Overrides getSize() on a single node, which drives its radius, its label
@@ -837,21 +847,25 @@ class OpenNotesHighlight extends obsidian.Plugin {
     };
   }
 
-  // Obsidian marks the active note's node as 'focused' and paints it in the
-  // theme's accent color, ignoring node.color. Overriding getFillColor() gives
-  // that node its highlight color too; the hover color is left alone.
+  // Overrides getFillColor() on a single node, the method Obsidian asks for a
+  // node's color. The hover color is left alone. This also covers the active
+  // note, whose node is of type 'focused' and ignores node.color in favor of
+  // the theme's accent color.
+  //
+  // Returns false if this Obsidian version has no such method.
   overrideNodeFill(node) {
     const plugin = this;
     const original = Object.getPrototypeOf(node).getFillColor;
-    if (typeof original !== 'function') return;
+    if (typeof original !== 'function') return false;
     node.getFillColor = function () {
       const hovered = this.renderer?.getHighlightNode?.() === this;
-      if (this.type === 'focused' && !hovered && this._onhColor && plugin.getNodeStatus(this)) return this._onhColor;
+      if (!hovered && this._onhColor && plugin.getNodeStatus(this)) return this._onhColor;
       return original.call(this);
     };
+    return true;
   }
 
-  // Applies color, size, and circle patches to a single node every frame.
+  // Applies color, size, and circle patches to a single node.
   applyToNode(node) {
     if (!node) return;
     this.patchNodeCircle(node);
@@ -862,79 +876,86 @@ class OpenNotesHighlight extends obsidian.Plugin {
     }
     // 'linked-*' notes reuse the color of the note they're linked to; the
     // reduced opacity that sets them apart is applied via worldAlpha
-    // (see patchNodeCircle), not here — node.color.a has no visible effect
-    // on the renderer, only its rgb component does.
+    // (see patchNodeCircle), not here.
     const rgb = status === 'pinned' || status === 'linked-pinned' ? this._pinnedColorInt : this._colorInt;
-    // Only written when it differs, so a steady graph doesn't allocate a new
-    // color object per highlighted node per frame.
-    if (node._onhColor && node.color === node._onhColor && node.color.rgb === rgb) return;
-    if (!node._onhColor) {
-      this.overrideNodeSize(node);
-      this.overrideNodeFill(node);
+    const isNew = !node._onhColor;
+    if (isNew || node._onhColor.rgb !== rgb) {
+      const previous = node._onhColor;
+      node._onhColor = { a: 1, rgb };
+      if (isNew) {
+        this.overrideNodeSize(node);
+        node._onhFill = this.overrideNodeFill(node);
+      }
+      if (previous && node.color === previous) node.color = node._onhColor;
+      this.snapTint(node);
     }
-    // Any color that isn't the one we wrote comes from Obsidian (e.g. a color
-    // group the user just edited) and is what has to be restored later.
-    if (!node._onhColor || node.color !== node._onhColor) node._onhOrigColor = node.color;
-    node.color = node._onhColor = { a: 1, rgb };
+    // Fallback without getFillColor(). Not used otherwise, because Obsidian
+    // compares node.color on every data refresh and redraws when it differs.
+    if (!node._onhFill && node.color !== node._onhColor) {
+      node._onhOrigColor = node.color;
+      node.color = node._onhColor;
+    }
   }
 
   // ── Pulse ──────────────────────────────────────────────────────────────────
 
-  // Creates, animates and removes the halos of one renderer; called every frame.
-  // `halos` maps each pulsing node to its PIXI.Graphics. A halo is a filled
-  // circle added behind the node (Obsidian sorts by zIndex; nodes use 1), and
-  // its position and base size are copied from the node's circle.
+  // Creates, positions and removes the halos of one renderer; called every frame.
   //
-  // Returns true if the graph has to be redrawn.
-  updateHalos(renderer, halos) {
-    const hanger = renderer.hanger; // container of all nodes; null while the graph is torn down
-    const pulsing = this._active && this.settings.enabled && this.settings.pulse && !!hanger;
-    let redraw = false;
-
-    for (const [node, halo] of halos) {
-      if (pulsing && node.circle && halo.parent === hanger && this.isSizedNode(node)) continue;
-      this.removeHalo(halo);
-      halos.delete(node);
-      redraw = true;
+  // Halos are HTML elements in a layer behind the (transparent) graph canvas,
+  // animated by CSS. The browser composites that on its own, so pulsing does not
+  // make Obsidian redraw the graph, which can take a few hundred milliseconds
+  // per frame in a vault with many thousand notes. The elements are only
+  // touched when their node moved, i.e. while the graph is being drawn anyway.
+  //
+  // `state` holds the layer element and a map of node -> halo.
+  updateHalos(renderer, state) {
+    const container = renderer.containerEl;
+    if (!this.settings.enabled || !this.settings.pulse || !container) {
+      this.removeHalos(state);
+      return;
     }
-    // offsetParent is null while the graph sits in a background tab.
-    if (!pulsing || !renderer.nodes || !renderer.containerEl?.offsetParent) return redraw;
-
-    const phase = (performance.now() % PULSE_MS) / PULSE_MS;
-    const growth = 1 - (1 - phase) * (1 - phase); // ease-out
-    for (const node of renderer.nodes) {
-      const circle = node.circle;
-      if (!circle || !this.isSizedNode(node)) continue;
-      let halo = halos.get(node);
-      if (!halo) {
-        // Built from the circle's own class, so it matches the PixiJS instance
-        // Obsidian uses without relying on a global.
-        halo = new circle.constructor();
-        halo.eventMode = 'none';
-        halo.zIndex = 0;
-        halo.beginFill(0xffffff);
-        halo.drawCircle(0, 0, CIRCLE_RADIUS);
-        halo.endFill();
-        hanger.addChild(halo);
-        halos.set(node, halo);
+    if (!state.layer) {
+      container.classList.add('onh-halo-host');
+      state.layer = container.createDiv({ cls: 'onh-halo-layer' });
+    }
+    // Which nodes pulse only changes with an update or while the graph draws.
+    if (state.gen !== this._gen || !this.isResting(renderer)) {
+      state.gen = this._gen;
+      const sized = new Set(renderer.nodes?.filter(node => node.circle && this.isSizedNode(node)));
+      for (const [node, halo] of state.halos) {
+        if (sized.has(node)) continue;
+        halo.el.remove();
+        state.halos.delete(node);
       }
-      halo.visible = circle.visible;
-      if (!circle.visible) continue;
-      halo.position.set(circle.x, circle.y);
-      // The circle is additionally enlarged by sizeMult at draw time.
-      halo.scale.set(circle.scale.x * this.settings.sizeMult * (1 + (PULSE_SCALE - 1) * growth));
-      halo.tint = this.getNodeStatus(node) === 'pinned' ? this._pinnedColorInt : this._colorInt;
-      // circle.alpha carries Obsidian's own fading (e.g. while hovering another node).
-      halo.alpha = PULSE_ALPHA * (1 - phase) * circle.alpha;
-      redraw = true;
+      for (const node of sized) {
+        if (!state.halos.has(node)) state.halos.set(node, { el: state.layer.createDiv({ cls: 'onh-halo' }), css: '' });
+      }
     }
-    return redraw;
+
+    const dpr = container.win?.devicePixelRatio ?? window.devicePixelRatio;
+    for (const [node, halo] of state.halos) {
+      const x = (node.x * renderer.scale + renderer.panX) / dpr;
+      const y = (node.y * renderer.scale + renderer.panY) / dpr;
+      const size = node.getSize() * renderer.nodeScale * renderer.scale * this.settings.sizeMult / dpr;
+      const radius = Math.max(MIN_HALO_RADIUS, size);
+      const color = this.getNodeStatus(node) === 'pinned' ? this.settings.pinnedColor : this.settings.color;
+      // circle.alpha carries Obsidian's own fading (e.g. while hovering another node).
+      const opacity = (node.circle?.alpha ?? 1).toFixed(2);
+      const css = `left:${(x - radius).toFixed(1)}px;top:${(y - radius).toFixed(1)}px;`
+        + `width:${(2 * radius).toFixed(1)}px;height:${(2 * radius).toFixed(1)}px;`
+        + `color:${color};opacity:${opacity}`;
+      if (css === halo.css) continue;
+      halo.css = css;
+      halo.el.style.cssText = css;
+    }
   }
 
-  removeHalo(halo) {
-    if (halo.destroyed) return; // already gone together with the graph
-    halo.parent?.removeChild(halo);
-    halo.destroy();
+  removeHalos(state) {
+    if (!state.layer) return;
+    state.layer.parentElement?.classList.remove('onh-halo-host');
+    state.layer.remove();
+    state.layer = null;
+    state.halos.clear();
   }
 
   // ── Renderer loop ──────────────────────────────────────────────────────────
@@ -946,54 +967,63 @@ class OpenNotesHighlight extends obsidian.Plugin {
   // events. New nodes can appear at any time (e.g. when links are followed or
   // the filter changes) and existing nodes get new circle objects without
   // warning. Polling every frame is the only reliable way to catch and patch
-  // all of them. The per-frame cost is low: it is just a property read per
-  // node, with no DOM access or layout thrashing.
+  // all of them. All of that only happens while the graph is being drawn, so
+  // the walk over nodes and edges is skipped while it rests.
   //
-  // Obsidian stops drawing a graph about a second after the last activity, so
-  // renderer.changed() has to be called whenever something visible changed —
-  // but only then, since each call keeps the graph drawing for another second.
-  // The pulse is the one effect that needs it on every frame.
   attachToRenderer(renderer) {
     const plugin = this;
     let frameId;
     // While highlighting is off, one pass per update is enough to restore the
-    // nodes; after that the loop idles instead of walking every node each frame.
-    let restoredGen = -1;
-    // The update this graph was last redrawn for; every update() may have changed
-    // which notes are highlighted or dimmed, so each one needs a redraw.
-    let drawnGen = -1;
-    const halos = new Map(); // see updateHalos()
+    // nodes; the same goes for a graph that isn't being drawn.
+    let appliedGen = -1;
+    const haloState = { layer: null, halos: new Map(), gen: -1 }; // see updateHalos()
     const loop = () => {
       // Stop looping once the renderer's graph leaf is gone (liveRenderers is
       // rebuilt on every update, and closing a leaf fires layout-change).
       // Removing it from patchedRenderers releases our reference to it.
       if (!plugin.liveRenderers.has(renderer)) {
         plugin.patchedRenderers.delete(renderer);
-        halos.forEach(halo => plugin.removeHalo(halo));
-        halos.clear();
+        plugin.removeHalos(haloState);
         return;
       }
       const enabled = plugin.settings.enabled;
-      const nodes = renderer.nodes;
-      if (nodes && (enabled || restoredGen !== plugin._gen)) {
+      const { nodes, links } = renderer;
+      const updated = appliedGen !== plugin._gen;
+      if (nodes && (updated || (enabled && !plugin.isResting(renderer)))) {
         nodes.forEach(node => plugin.applyToNode(node));
-        restoredGen = enabled ? -1 : plugin._gen;
+        // Edges only need patching while edge highlighting is on; lines patched
+        // earlier fall through to their original values when it is off.
+        if (links && enabled && plugin.settings.highlightEdges) links.forEach(link => plugin.patchLinkLine(link));
+        appliedGen = plugin._gen;
+        if (updated) plugin.redraw(renderer);
       }
-      // Edges only need patching while edge highlighting is on; lines patched
-      // earlier fall through to their original values when it is off.
-      const links = renderer.links;
-      if (links && enabled && plugin.settings.highlightEdges) links.forEach(link => plugin.patchLinkLine(link));
-      const pulsing = plugin.updateHalos(renderer, halos);
-      if (pulsing || drawnGen !== plugin._gen) renderer.changed?.();
-      drawnGen = plugin._gen;
+      plugin.updateHalos(renderer, haloState);
       frameId = requestAnimationFrame(loop);
     };
     frameId = requestAnimationFrame(loop);
     this.register(() => {
       cancelAnimationFrame(frameId);
-      halos.forEach(halo => plugin.removeHalo(halo));
-      halos.clear();
+      plugin.removeHalos(haloState);
     });
+  }
+
+  // Whether Obsidian has stopped drawing this graph for lack of activity.
+  isResting(renderer) {
+    return renderer.idleFrames > IDLE_AFTER_FRAMES;
+  }
+
+  // Draws a resting graph again so that highlight changes become visible.
+  //
+  // renderer.changed() would keep it drawing for another 60 frames. With many
+  // thousand notes that can block Obsidian for several seconds after each note
+  // switch, so the idle counter is only turned back by a few frames.
+  redraw(renderer) {
+    if (typeof renderer.idleFrames !== 'number' || !renderer.queueRender) {
+      renderer.changed?.();
+      return;
+    }
+    renderer.idleFrames = Math.min(renderer.idleFrames, IDLE_AFTER_FRAMES - REDRAW_FRAMES);
+    renderer.queueRender();
   }
 
   // ── In-graph control panel ─────────────────────────────────────────────────
@@ -1248,7 +1278,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
 
   // Wakes up idle graphs so they pick up the current settings.
   redrawGraphs() {
-    this.liveRenderers.forEach(renderer => renderer.changed?.());
+    this.liveRenderers.forEach(renderer => this.redraw(renderer));
   }
 }
 

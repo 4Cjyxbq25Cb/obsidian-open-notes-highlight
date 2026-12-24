@@ -188,3 +188,37 @@
 .onh-step-btn.is-active {
   background: var(--interactive-accent);
 }
+
+/* Pulsing halos: a layer behind the transparent graph canvas. isolation keeps
+   the negative z-index inside the graph, above its background. */
+.onh-halo-host {
+  isolation: isolate;
+}
+
+.onh-halo-layer {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.onh-halo {
+  position: absolute;
+}
+
+/* Only transform and opacity are animated, so no layout or paint is needed. */
+.onh-halo::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: currentColor;
+  will-change: transform, opacity;
+  animation: onh-pulse 2s ease-out infinite;
+}
+
+@keyframes onh-pulse {
+  from { transform: scale(1); opacity: 0.45; }
+  to { transform: scale(2.6); opacity: 0; }
+}
