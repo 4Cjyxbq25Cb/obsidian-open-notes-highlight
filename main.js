@@ -45,6 +45,7 @@ const DEFAULTS = {
   highlightEdges: false, // whether edges touching an open/pinned note get tinted in its color
   edgeOpacity: 1,        // worldAlpha used for highlighted edges
   pulse: false,          // whether open/pinned notes emit a soft pulsing halo
+  pulseStrength: 0.6,    // opacity a halo starts from before it fades out
 };
 
 // Smallest radius (in CSS pixels) a pulsing halo starts from, so that it stays
@@ -58,7 +59,7 @@ const REDRAW_FRAMES = 4;
 
 // Settings whose value shows or hides other settings; the imperative settings
 // tab re-renders when one of them changes.
-const RELAYOUT_KEYS = new Set(['scope', 'highlightLinked', 'highlightEdges']);
+const RELAYOUT_KEYS = new Set(['scope', 'pulse', 'highlightLinked', 'highlightEdges']);
 
 // ─── Settings Tab ────────────────────────────────────────────────────────────
 
@@ -150,6 +151,12 @@ class SettingsTab extends obsidian.PluginSettingTab {
         name: 'Pulse open notes',
         desc: 'Show a soft pulsing halo behind open and pinned notes.',
         control: { type: 'toggle', key: 'pulse' },
+      },
+      {
+        name: 'Pulse strength',
+        desc: 'How strong the halo is when a pulse starts (only relevant when "Pulse open notes" is on)',
+        visible: () => this.plugin.settings.pulse,
+        control: { type: 'slider', key: 'pulseStrength', min: 0.1, max: 1, step: 0.1 },
       },
       {
         name: 'Dim opacity',
@@ -917,6 +924,11 @@ class OpenNotesHighlight extends obsidian.Plugin {
     if (!state.layer) {
       container.classList.add('onh-halo-host');
       state.layer = container.createDiv({ cls: 'onh-halo-layer' });
+      state.strength = null;
+    }
+    if (state.strength !== this.settings.pulseStrength) {
+      state.strength = this.settings.pulseStrength;
+      state.layer.style.setProperty('--onh-pulse-strength', String(state.strength));
     }
     // Which nodes pulse only changes with an update or while the graph draws.
     if (state.gen !== this._gen || !this.isResting(renderer)) {
@@ -1114,7 +1126,12 @@ class OpenNotesHighlight extends obsidian.Plugin {
     });
 
     const pulseToggle = this._toggleRow(contentEl, 'Pulse', '', this.settings.pulse, async v => {
-      this.settings.pulse = v; await this.saveSettings();
+      this.settings.pulse = v; await this.saveSettings(); // syncPanels() shows/hides the strength below
+    });
+
+    const STRENGTH_STEPS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
+    const pulseStrengthRow = this._stepRow(contentEl, 'Pulse strength', STRENGTH_STEPS, this.settings.pulseStrength, async v => {
+      this.settings.pulseStrength = v; await this.saveSettings();
     });
 
     const linkedToggle = this._toggleRow(contentEl, 'Highlight linked', 'onh-row-bt', this.settings.highlightLinked, async v => {
@@ -1136,7 +1153,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
     this.graphPanels.push({
       panel, enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, pulseToggle, linkedToggle, edgesToggle,
       updateSize: sizeRow.update, updateDim: dimRow.update, updateLinkedOpacity: linkedOpacityRow.update,
-      updateEdgeOpacity: edgeOpacityRow.update,
+      updateEdgeOpacity: edgeOpacityRow.update, pulseStrengthRow,
     });
     this.register(() => {
       observer.disconnect();
@@ -1202,7 +1219,8 @@ class OpenNotesHighlight extends obsidian.Plugin {
   }
 
   // Builds a row of discrete step buttons (used for the numeric values in the
-  // panel). Returns { update(value) } so the row can be synced when settings change.
+  // panel). Returns { wrapper, update(value) } so the row can be hidden and
+  // synced when settings change.
   _stepRow(parent, label, steps, currentValue, onSelect) {
     const wrapper = parent.createDiv({ cls: 'onh-steprow' });
     const top = wrapper.createDiv({ cls: 'onh-steprow-top' });
@@ -1222,7 +1240,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
       buttons.forEach(({ btn, step }) => btn.classList.toggle('is-active', step === nearest));
     };
     update(currentValue);
-    return { update };
+    return { wrapper, update };
   }
 
   // Pushes current settings values into all open in-graph panels.
@@ -1242,7 +1260,7 @@ class OpenNotesHighlight extends obsidian.Plugin {
       : [{ value: '', label: this.workspacesApi() ? 'None saved' : 'Plugin off' }];
     const resolvedWorkspace = inWorkspaceScope ? this.resolveWorkspaceName() : null;
 
-    for (const { enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, pulseToggle, linkedToggle, edgesToggle, updateSize, updateDim, updateLinkedOpacity, updateEdgeOpacity } of this.graphPanels) {
+    for (const { enableToggle, scopeSelect, workspaceSelect, colorInput, pinnedColorInput, pulseToggle, linkedToggle, edgesToggle, updateSize, updateDim, updateLinkedOpacity, updateEdgeOpacity, pulseStrengthRow } of this.graphPanels) {
       enableToggle.checked = this.settings.enabled;
       scopeSelect.select.value = this.settings.scope;
       workspaceSelect.row.classList.toggle('onh-hidden', !inWorkspaceScope);
@@ -1250,6 +1268,8 @@ class OpenNotesHighlight extends obsidian.Plugin {
       colorInput.value = this.settings.color;
       pinnedColorInput.value = this.settings.pinnedColor;
       pulseToggle.checked = this.settings.pulse;
+      pulseStrengthRow.wrapper.classList.toggle('onh-hidden', !this.settings.pulse);
+      pulseStrengthRow.update(this.settings.pulseStrength);
       linkedToggle.checked = this.settings.highlightLinked;
       edgesToggle.checked = this.settings.highlightEdges;
       updateSize(this.settings.sizeMult);

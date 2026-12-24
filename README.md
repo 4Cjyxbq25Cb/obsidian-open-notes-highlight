@@ -51,6 +51,7 @@ A small **control panel** appears in the bottom-right corner of the graph view f
 | **Pinned note color** | Color used to highlight pinned notes | `#61afef` (blue) |
 | **Size multiplier** | How much larger open notes appear (1 = normal size) | `1` |
 | **Pulse open notes** | Soft pulsing halo behind open and pinned notes | off |
+| **Pulse strength** | How strong the halo is when a pulse starts (only shown while pulsing is on) | `0.6` |
 | **Dim opacity** | Opacity of non-open nodes (0 = invisible, 1 = normal) | `1` |
 | **Highlight linked notes** | Also tint notes directly linked to an open or pinned note | off |
 | **Linked note opacity** | Opacity of those linked notes | `1` |

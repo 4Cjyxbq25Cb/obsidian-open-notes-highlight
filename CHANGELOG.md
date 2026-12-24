@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+
+- **Adjustable pulse strength.** Set how strong the halo is, either with
+  **Pulse strength** in the settings or in the in-graph control panel. The
+  control appears once pulsing is turned on; the default looks the same as before.
+
+---
+
 ## 1.5.2
 
 - **More visible pulse.** The halo had become fainter in 1.5.1 because it faded

@@ -108,7 +108,7 @@
   gap: 8px;
 }
 
-.onh-hidden {
+.onh-panel .onh-hidden {
   display: none;
 }
 
@@ -226,6 +226,6 @@
 }
 
 @keyframes onh-pulse-fade {
-  from { opacity: 0.6; }
+  from { opacity: var(--onh-pulse-strength, 0.6); }
   to { opacity: 0; }
 }
